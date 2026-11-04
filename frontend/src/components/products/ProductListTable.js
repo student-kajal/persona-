@@ -1112,13 +1112,6 @@ const handleGeneratePDF = async () => {
     idsToExport = selected;
     const selectedGroups = {};
     const selectedProducts = filteredProducts.filter(p => selected.includes(p._id));
-    const zeroStockSelected = selectedProducts.filter(
-      p => (p.totalPairs || (p.cartons * p.pairPerCarton)) === 0
-    );
-    if (zeroStockSelected.length > 0) {
-      alert('Warning: आपने zero stock वाले products select किए हैं। कृपया valid stock वाले products select करें।');
-      return;
-    }
     selectedProducts.forEach(p => {
       const groupKey = `${p.article}-${p.gender}`;
       if (!selectedGroups[groupKey]) {
@@ -1402,6 +1395,5 @@ const handleGeneratePDF = async () => {
 };
 
 export default ProductListTable;
-
 
 

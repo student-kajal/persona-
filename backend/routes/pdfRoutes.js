@@ -660,6 +660,7 @@ const SalaryEntry = require('../models/SalaryEntry');
 const History = require('../models/History');
 const axios = require('axios');
 const sharp = require('sharp');
+const { buildNetChallanOutPipeline } = require('../utils/stockCalculations');
 
 /* ---------------- THEME ---------------- */
 const BG_COLOR = '#ECEFF1';     // very light grey
@@ -691,6 +692,10 @@ const vGroup = (t = '', g = '') => {
   return { order: 99 };
 };
 
+const uniqueValues = (variants, field) =>
+  [...new Set(variants.map(variant => variant[field]).filter(value => value !== null && value !== undefined && value !== ''))]
+    .sort((a, b) => String(a).localeCompare(String(b), undefined, { numeric: true }));
+
 /* ---------------- ROUTE ---------------- */
 
 router.post('/generate-pdf', async (req, res) => {
@@ -720,15 +725,7 @@ router.post('/generate-pdf', async (req, res) => {
       { $group: { _id: '$product', total: { $sum: '$cartons' } } }
     ]);
 
-    const challanTotals = await History.aggregate([
-      { $match: { product: { $in: prodIds }, action: 'CHALLAN_OUT' } },
-      {
-        $group: {
-          _id: '$product',
-          totalOut: { $sum: { $abs: '$quantityChanged' } }
-        }
-      }
-    ]);
+    const challanTotals = await History.aggregate(buildNetChallanOutPipeline(prodIds));
 
     const salaryMap = new Map();
     salaryTotals.forEach(s =>
@@ -744,16 +741,17 @@ router.post('/generate-pdf', async (req, res) => {
     prods.forEach(p => {
       const s = salaryMap.get(p._id.toString()) || 0;
       const c = challanMap.get(p._id.toString()) || 0;
-      p.cartons = Math.max(0, s - c);
+      p.cartons = s - c;
     });
 
     /* ---------------- PDF SETUP ---------------- */
 
     const PAGE_W = 595;
-    const PAGE_H = 720;
+    const PAGE_H = 842;
 
     const LEFT_W = 380; // wide image panel
-    const RIGHT_W = PAGE_W - LEFT_W;
+    const MAX_COLORS_PER_PAGE = 28;
+    const SIZES_PER_TABLE = 4;
 
     const doc = new PDFKit({
       size: [PAGE_W, PAGE_H],
@@ -781,18 +779,42 @@ router.post('/generate-pdf', async (req, res) => {
     }, {});
 
     const groups = Object.entries(grouped)
-      .filter(([_, g]) =>
-        g.variants.reduce((sum, v) => sum + (v.cartons || 0), 0) > 0
-      )
+      .map(([key, group]) => [
+        key,
+        { ...group, variants: group.variants.filter(variant => (variant.cartons || 0) > 0) }
+      ])
+      .filter(([, group]) => group.variants.length > 0)
       .sort((a, b) => {
         const A = a[1], B = b[1];
         return (
           vGroup(A.stockType, A.gender).order -
           vGroup(B.stockType, B.gender).order ||
           (A.series || '').localeCompare(B.series || '') ||
-          A.article.localeCompare(B.article)
+          String(A.article || '').localeCompare(String(B.article || ''), undefined, { numeric: true })
         );
       });
+
+    const pages = groups.flatMap(([, group]) => {
+      const sizes = uniqueValues(group.variants, 'size')
+        .map(size => String(size).trim().toUpperCase())
+        .filter(Boolean);
+      const colors = [...new Set(group.variants.map(v => v.color?.trim() || '-'))];
+      const sizeChunks = [];
+      for (let i = 0; i < sizes.length; i += SIZES_PER_TABLE) {
+        sizeChunks.push(sizes.slice(i, i + SIZES_PER_TABLE));
+      }
+      if (!sizeChunks.length) sizeChunks.push([]);
+
+      const colorChunks = [];
+      for (let i = 0; i < colors.length; i += MAX_COLORS_PER_PAGE) {
+        colorChunks.push(colors.slice(i, i + MAX_COLORS_PER_PAGE));
+      }
+      if (!colorChunks.length) colorChunks.push([]);
+
+      return sizeChunks.flatMap(sizeChunk =>
+        colorChunks.map(colorChunk => ({ group, sizes: sizeChunk, colors: colorChunk }))
+      );
+    });
 
     const imageBuffers = new Map();
     if (includeImages) {
@@ -832,16 +854,12 @@ router.post('/generate-pdf', async (req, res) => {
 
     const drawTable = (doc, x0, y0, sizes, colors, variants) => {
       const rowH = 20;
-      // const colW = 46;
-      // const labelW = 75;
       const colW = 34;
-const labelW = 60;
-
+      const labelW = 60;
       const totalW = labelW + sizes.length * colW;
 
       // HEADER
-     // doc.rect(x0, y0, totalW, rowH).fillColor('#4A1F1F').fill();
-      doc.rect(x0, y0, totalW, rowH).fillColor('#0B1F3B').fill()
+      doc.rect(x0, y0, totalW, rowH).fillColor('#0B1F3B').fill();
       doc
         .fillColor('white')
         .font('Helvetica-Bold')
@@ -871,13 +889,13 @@ const labelW = 60;
         let cx = x0 + labelW;
 
         sizes.forEach(sz => {
-          const v = variants.find(
-            vv =>
-              vv.color?.trim() === clr &&
-              vv.size?.trim().toUpperCase() === sz
+          const matchingVariants = variants.filter(v =>
+            (v.color?.trim() || '-') === clr &&
+            v.size?.trim().toUpperCase() === sz
           );
-
-          const val = v?.cartons || '-';
+          const val = matchingVariants.length
+            ? matchingVariants.reduce((total, variant) => total + (Number(variant.cartons) || 0), 0)
+            : '-';
 
           doc
             .fillColor(val !== '-' ? '#263238' : '#999')
@@ -899,18 +917,16 @@ const labelW = 60;
 
     /* ---------------- LOOP ---------------- */
 
-    for (let i = 0; i < groups.length; i++) {
+    for (let i = 0; i < pages.length; i++) {
       if (i) doc.addPage();
-      const g = groups[i][1];
+      const { group: g, sizes, colors } = pages[i];
       const now = nowIND();
 
       /* BACKGROUND */
-     // doc.rect(0, 0, PAGE_W, PAGE_H).fillColor('#E6E6E6').fill();
-     doc.rect(0, 0, PAGE_W, PAGE_H).fillColor('#E3F2FD').fill();
+      doc.rect(0, 0, PAGE_W, PAGE_H).fillColor('#E3F2FD').fill();
 
       /* ---------------- FULL WIDTH HEADER ---------------- */
-      //doc.rect(0, 0, PAGE_W, 110).fillColor('#4A1F1F').fill();
-      doc.rect(0, 0, PAGE_W, 110).fillColor('#0B1F3B').fill();
+      doc.rect(0, 0, PAGE_W, 138).fillColor('#0B1F3B').fill();
 
       doc
         .fillColor('white')
@@ -937,12 +953,20 @@ const labelW = 60;
           20,
           88
         );
+      if (showRate) {
+        const rates = uniqueValues(g.variants, 'rate');
+        doc.fontSize(9).text(`Rate(s): ${rates.length ? rates.join(', ') : '-'}`, 20, 108, { width: PAGE_W - 40 });
+      }
+      if (showMRP) {
+        const mrps = uniqueValues(g.variants, 'mrp');
+        doc.fontSize(9).text(`MRP(s): ${mrps.length ? mrps.join(', ') : '-'}`, 20, showRate ? 122 : 108, { width: PAGE_W - 40 });
+      }
 
       /* LEFT IMAGE PANEL (CONTAIN MODE — NO CROP) */
       const leftX = 0;
-      const leftY = 120;
+      const leftY = 145;
       const leftW = LEFT_W;
-      const leftH = PAGE_H - 140;
+      const leftH = PAGE_H - 165;
 
       const imageBuffer = g.image && imageBuffers.get(g.image);
       if (imageBuffer) {
@@ -975,33 +999,17 @@ const labelW = 60;
       }
 
       /* TABLE AREA */
-      const vars = g.variants.filter(v => (v.cartons || 0) > 0);
-
-      let sizes = [
-        ...new Set(vars.map(v => v.size?.trim().toUpperCase()))
-      ].filter(Boolean);
-
-      let colors = [
-        ...new Set(vars.map(v => v.color?.trim() || '-'))
-      ].slice(0, 7);
-
-      let tableY = 130;
+      const vars = g.variants;
+      const tableY = 150;
       const rightX = LEFT_W + 10;
-
-      // 4 columns per table
-      const chunk = 4;
-      for (let s = 0; s < sizes.length; s += chunk) {
-        const sizeBlock = sizes.slice(s, s + chunk);
-        tableY = drawTable(doc, rightX, tableY, sizeBlock, colors, vars);
-        tableY += 18;
-      }
+      drawTable(doc, rightX, tableY, sizes, colors, vars);
 
       /* FOOTER */
       doc
         .fillColor(ACCENT)
         .fontSize(9)
         .text(
-          `Page ${i + 1} of ${groups.length}`,
+          `Page ${i + 1} of ${pages.length}`,
           0,
           PAGE_H - 18,
           { width: PAGE_W, align: 'center' }
