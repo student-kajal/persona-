@@ -135,14 +135,12 @@ router.get('/:id', async (req, res) => {
     ];
 
     rightFields.forEach((field, index) => {
-      const y = rightY + (index * 16);
+      const y = rightY + (index * 14);
       doc.font('Helvetica-Bold').text(field.label, rightCol, y, { continued: true });
       doc.font('Helvetica').text(` : ${field.value}`, { continued: false });
     });
 
-    doc.moveDown(2);
-
-    const tableTop = doc.y + 10;
+    const tableTop = Math.max(doc.y + 10, rightY + rightFields.length * 14 + 10);
     const tableLeft = 40;
     
     const columns = [
@@ -156,41 +154,68 @@ router.get('/:id', async (req, res) => {
       { label: 'Amount', x: tableLeft + 430, width: 80 }
     ];
 
-    let headerY = tableTop;
-    doc.fontSize(9).font('Helvetica-Bold');
-
-    columns.forEach(col => {
-      doc.text(col.label, col.x, headerY, { 
-        width: col.width, 
-        align: 'center' 
-      });
-    });
-
     const tableWidth = columns[columns.length - 1].x + columns[columns.length - 1].width - tableLeft;
-    doc.rect(tableLeft, headerY - 5, tableWidth, 25).stroke();
-    
-    let currentX = tableLeft;
-    columns.forEach(col => {
-      currentX += col.width;
-      if (currentX < tableLeft + tableWidth) {
-        doc.moveTo(currentX, headerY - 5).lineTo(currentX, headerY + 20).stroke();
-      }
-    });
+    const rowHeight = 13;
+    const totalsSpace = 45;
+    const pageBottom = () => doc.page.height - doc.page.margins.bottom;
+    let currentX;
 
-    let rowY = headerY + 25;
+    const drawTableHeader = headerY => {
+      doc.fontSize(9).font('Helvetica-Bold');
+      columns.forEach(col => {
+        doc.text(col.label, col.x, headerY, {
+          width: col.width,
+          align: 'center',
+          lineBreak: false,
+          ellipsis: true
+        });
+      });
+
+      doc.rect(tableLeft, headerY - 5, tableWidth, 25).stroke();
+      currentX = tableLeft;
+      columns.forEach(col => {
+        currentX += col.width;
+        if (currentX < tableLeft + tableWidth) {
+          doc.moveTo(currentX, headerY - 5).lineTo(currentX, headerY + 20).stroke();
+        }
+      });
+    };
+
+    const drawContinuationHeader = () => {
+      doc.addPage();
+      doc.fontSize(14).font('Helvetica-Bold')
+        .text('GPFAX FOOTWEAR - ESTIMATE', tableLeft, 35, { align: 'center', width: tableWidth });
+      doc.fontSize(9).font('Helvetica')
+        .text(`Party: ${challan.partyName}    Invoice No.: ${challan.invoiceNo}`, tableLeft, 60, {
+          width: tableWidth,
+          lineBreak: false,
+          ellipsis: true
+        });
+      doc.text(`Date: ${formattedDate}`, tableLeft, 75);
+      drawTableHeader(100);
+      return 125;
+    };
+
+    drawTableHeader(tableTop);
+    let rowY = tableTop + 25;
     let totalAmount = 0;
     let serialNo = 1;
 
     doc.font('Helvetica').fontSize(8);
 
     challan.items.forEach(item => {
-      doc.rect(tableLeft, rowY, tableWidth, 15).stroke();
+      if (rowY + rowHeight > pageBottom() - totalsSpace) {
+        rowY = drawContinuationHeader();
+        doc.font('Helvetica').fontSize(8);
+      }
+
+      doc.rect(tableLeft, rowY, tableWidth, rowHeight).stroke();
       
       currentX = tableLeft;
       columns.forEach(col => {
         currentX += col.width;
         if (currentX < tableLeft + tableWidth) {
-          doc.moveTo(currentX, rowY).lineTo(currentX, rowY + 15).stroke();
+          doc.moveTo(currentX, rowY).lineTo(currentX, rowY + rowHeight).stroke();
         }
       });
 
@@ -208,12 +233,14 @@ router.get('/:id', async (req, res) => {
       columns.forEach((col, index) => {
         doc.text(rowData[index], col.x + 2, rowY + 3, { 
           width: col.width - 4, 
-          align: index === 0 ? 'left' : 'center' 
+          align: index === 0 ? 'left' : 'center',
+          lineBreak: false,
+          ellipsis: true
         });
       });
 
       totalAmount += item.amount;
-      rowY += 15;
+      rowY += rowHeight;
       serialNo++;
     });
 
