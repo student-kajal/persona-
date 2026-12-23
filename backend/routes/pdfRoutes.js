@@ -838,18 +838,24 @@ router.post('/generate-pdf', async (req, res) => {
       const imageUrls = [...new Set(groups.map(([, group]) => group.image).filter(Boolean))];
       imageCount = imageUrls.length;
       let nextImage = 0;
+      let imageFailureFound = false;
       const imageErrors = [];
+      const activeImageRequests = new Set();
       const workers = Array.from(
         { length: Math.min(20, imageUrls.length) },
         async () => {
-          while (nextImage < imageUrls.length) {
+          while (!imageFailureFound && nextImage < imageUrls.length) {
             const imageUrl = imageUrls[nextImage++];
             let lastError;
-            for (let attempt = 1; attempt <= 3; attempt++) {
+            for (let attempt = 1; attempt <= 2; attempt++) {
+              if (imageFailureFound) break;
+              const controller = new AbortController();
+              activeImageRequests.add(controller);
               try {
                 const response = await axios.get(imageUrl, {
                   responseType: 'arraybuffer',
-                  timeout: 30000,
+                  timeout: 12000,
+                  signal: controller.signal,
                   maxContentLength: 10 * 1024 * 1024
                 });
                 const imageBuffer = await sharp(Buffer.from(response.data))
@@ -862,24 +868,29 @@ router.post('/generate-pdf', async (req, res) => {
                 lastError = null;
                 break;
               } catch (error) {
+                if (imageFailureFound || controller.signal.aborted) break;
                 lastError = error;
-                console.error(`Image load attempt ${attempt}/3 failed:`, error.message);
-                if (attempt < 3) {
+                console.error(`Image load attempt ${attempt}/2 failed:`, error.message);
+                if (attempt < 2) {
                   await new Promise(resolve => setTimeout(resolve, attempt * 1000));
                 }
+              } finally {
+                activeImageRequests.delete(controller);
               }
             }
             if (lastError) {
               imageErrors.push({ imageUrl, message: lastError.message });
+              imageFailureFound = true;
+              activeImageRequests.forEach(controller => controller.abort());
             }
           }
         }
       );
       await Promise.all(workers);
       if (imageErrors.length) {
-        console.error(`PDF export stopped: ${imageErrors.length} of ${imageUrls.length} images could not be loaded after ${Math.round((Date.now() - stockReadyAt) / 1000)}s`);
+        console.error(`PDF export stopped: image loading failed after ${Math.round((Date.now() - stockReadyAt) / 1000)}s`);
         return res.status(502).json({
-          error: 'Some product images could not be loaded after 3 attempts. No PDF was created; please retry or use PDF (No Image).',
+          error: 'A product image could not be loaded after 2 attempts. No PDF was created; please retry or use PDF (No Image).',
           failedImages: imageErrors.length
         });
       }
