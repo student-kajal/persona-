@@ -1146,7 +1146,7 @@ const handleGeneratePDF = async () => {
       filters: {}
     }, { 
       responseType: 'blob',
-      timeout: 180000 // 3 minutes for image-heavy catalogues
+      timeout: 300000 // allow slower devices/networks to finish image-heavy catalogues
     });
 
     triggerDownload(
@@ -1156,7 +1156,9 @@ const handleGeneratePDF = async () => {
   } catch (err) {
     console.error('PDF Error:', err);
     if (err.code === 'ECONNABORTED') {
-      alert('⏱️ PDF generation is taking longer than expected. Please try selecting fewer products or try again.');
+      alert('⏱️ PDF generation timed out. Try PDF (No Image) or export fewer products.');
+    } else if (err.response?.status === 502) {
+      alert('❌ Some product images could not be loaded after retries. No PDF was created. Please retry, or choose PDF (No Image).');
     } else {
       alert('❌ PDF download failed. Please try again.');
     }

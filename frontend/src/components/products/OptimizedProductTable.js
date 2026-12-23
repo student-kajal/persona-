@@ -683,12 +683,13 @@ export default function OptimizedProductTable({ title = 'Stock Inventory' }) {
         includeImages: pdfExportType === 'withImage',
         showRate, showMRP,
         filters: {}
-      }, { responseType: 'blob', timeout: 180000 });
+      }, { responseType: 'blob', timeout: 300000 });
 
       triggerDownload(new Blob([response.data], { type: 'application/pdf' }), 'catalogue.pdf');
     } catch(err) {
       console.error('PDF error:', err);
-      if (err.code === 'ECONNABORTED') alert('⏱️ PDF generation timed out. Try fewer products.');
+      if (err.code === 'ECONNABORTED') alert('⏱️ PDF generation timed out. Try PDF (No Image) or export fewer products.');
+      else if (err.response?.status === 502) alert('❌ Some product images could not be loaded after retries. No PDF was created. Please retry, or choose PDF (No Image).');
       else alert('❌ PDF download failed. Please try again.');
     } finally {
       setPdfLoading(false);

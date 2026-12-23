@@ -699,6 +699,13 @@ const uniqueValues = (variants, field) =>
 /* ---------------- ROUTE ---------------- */
 
 router.post('/generate-pdf', async (req, res) => {
+  const requestStartedAt = Date.now();
+  let imageCount = 0;
+  let pageCount = 0;
+  let productQueryMs = 0;
+  let stockCalculationMs = 0;
+  let layoutMs = 0;
+  let imageLoadMs = 0;
   try {
     const { includeImages, filters = {}, showRate, showMRP, productIds = [] } =
       req.body;
@@ -715,7 +722,10 @@ router.post('/generate-pdf', async (req, res) => {
           )
         };
 
-    const prods = await Product.find(q).lean();
+    const prods = await Product.find(q)
+      .select('_id article image stockType gender mrp rate series size color cartons pairPerCarton')
+      .lean();
+    productQueryMs = Date.now() - requestStartedAt;
     const prodIds = prods.map(p => p._id);
 
     /* -------- LIVE CARTON CALCULATION -------- */
@@ -726,6 +736,8 @@ router.post('/generate-pdf', async (req, res) => {
     ]);
 
     const challanTotals = await History.aggregate(buildNetChallanOutPipeline(prodIds));
+    const stockReadyAt = Date.now();
+    stockCalculationMs = stockReadyAt - requestStartedAt - productQueryMs;
 
     const salaryMap = new Map();
     salaryTotals.forEach(s =>
@@ -753,19 +765,6 @@ router.post('/generate-pdf', async (req, res) => {
     const MAX_COLORS_PER_PAGE = 28;
     const SIZES_PER_TABLE = 4;
 
-    const doc = new PDFKit({
-      size: [PAGE_W, PAGE_H],
-      margins: { top: 0, bottom: 0, left: 0, right: 0 }
-    });
-
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader(
-      'Content-Disposition',
-      'attachment; filename=GPFAX-stock-report.pdf'
-    );
-
-    doc.pipe(res);
-
     /* ---------------- GROUP ---------------- */
 
     const grouped = prods.reduce((m, p) => {
@@ -779,10 +778,25 @@ router.post('/generate-pdf', async (req, res) => {
     }, {});
 
     const groups = Object.entries(grouped)
-      .map(([key, group]) => [
-        key,
-        { ...group, variants: group.variants.filter(variant => (variant.cartons || 0) > 0) }
-      ])
+      .map(([key, group]) => {
+        const variants = group.variants.filter(variant => (variant.cartons || 0) > 0);
+        const stockTotals = new Map();
+
+        variants.forEach(variant => {
+          const color = variant.color?.trim() || '-';
+          const size = variant.size?.trim().toUpperCase();
+          if (!size) return;
+
+          let sizeTotals = stockTotals.get(color);
+          if (!sizeTotals) {
+            sizeTotals = new Map();
+            stockTotals.set(color, sizeTotals);
+          }
+          sizeTotals.set(size, (sizeTotals.get(size) || 0) + (Number(variant.cartons) || 0));
+        });
+
+        return [key, { ...group, variants, stockTotals }];
+      })
       .filter(([, group]) => group.variants.length > 0)
       .sort((a, b) => {
         const A = a[1], B = b[1];
@@ -815,44 +829,83 @@ router.post('/generate-pdf', async (req, res) => {
         colorChunks.map(colorChunk => ({ group, sizes: sizeChunk, colors: colorChunk }))
       );
     });
+    pageCount = pages.length;
+    layoutMs = Date.now() - stockReadyAt;
 
     const imageBuffers = new Map();
+    const imageFetchStartedAt = Date.now();
     if (includeImages) {
       const imageUrls = [...new Set(groups.map(([, group]) => group.image).filter(Boolean))];
+      imageCount = imageUrls.length;
       let nextImage = 0;
+      const imageErrors = [];
       const workers = Array.from(
-        { length: Math.min(6, imageUrls.length) },
+        { length: Math.min(20, imageUrls.length) },
         async () => {
           while (nextImage < imageUrls.length) {
             const imageUrl = imageUrls[nextImage++];
-            try {
-              const response = await axios.get(imageUrl, {
-                responseType: 'arraybuffer',
-                timeout: 15000,
-                maxContentLength: 10 * 1024 * 1024
-              });
-              imageBuffers.set(
-                imageUrl,
-                await sharp(Buffer.from(response.data))
+            let lastError;
+            for (let attempt = 1; attempt <= 3; attempt++) {
+              try {
+                const response = await axios.get(imageUrl, {
+                  responseType: 'arraybuffer',
+                  timeout: 30000,
+                  maxContentLength: 10 * 1024 * 1024
+                });
+                const imageBuffer = await sharp(Buffer.from(response.data))
                   .rotate()
                   .flatten({ background: '#ffffff' })
-                  .resize({ width: 1200, height: 1200, fit: 'inside', withoutEnlargement: true })
-                  .jpeg({ quality: 78 })
-                  .toBuffer()
-              );
-            } catch (error) {
-              console.error('Image load error:', error.message);
-              imageBuffers.set(imageUrl, null);
+                  .resize({ width: 900, height: 900, fit: 'inside', withoutEnlargement: true })
+                  .jpeg({ quality: 75 })
+                  .toBuffer();
+                imageBuffers.set(imageUrl, imageBuffer);
+                lastError = null;
+                break;
+              } catch (error) {
+                lastError = error;
+                console.error(`Image load attempt ${attempt}/3 failed:`, error.message);
+                if (attempt < 3) {
+                  await new Promise(resolve => setTimeout(resolve, attempt * 1000));
+                }
+              }
+            }
+            if (lastError) {
+              imageErrors.push({ imageUrl, message: lastError.message });
             }
           }
         }
       );
       await Promise.all(workers);
+      if (imageErrors.length) {
+        console.error(`PDF export stopped: ${imageErrors.length} of ${imageUrls.length} images could not be loaded after ${Math.round((Date.now() - stockReadyAt) / 1000)}s`);
+        return res.status(502).json({
+          error: 'Some product images could not be loaded after 3 attempts. No PDF was created; please retry or use PDF (No Image).',
+          failedImages: imageErrors.length
+        });
+      }
     }
+    imageLoadMs = Date.now() - imageFetchStartedAt;
+
+    const doc = new PDFKit({
+      size: [PAGE_W, PAGE_H],
+      margins: { top: 0, bottom: 0, left: 0, right: 0 }
+    });
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      'attachment; filename=GPFAX-stock-report.pdf'
+    );
+    const renderStartedAt = Date.now();
+    res.once('finish', () => {
+      console.log(`PDF response finished: products=${prods.length}, groups=${groups.length}, pages=${pageCount}, images=${imageCount}, productQueryMs=${productQueryMs}, stockCalculationMs=${stockCalculationMs}, layoutMs=${layoutMs}, imageLoadMs=${imageLoadMs}, renderAndTransferMs=${Date.now() - renderStartedAt}, totalMs=${Date.now() - requestStartedAt}`);
+    });
+
+    doc.pipe(res);
 
     /* ---------------- TABLE DRAWER ---------------- */
 
-    const drawTable = (doc, x0, y0, sizes, colors, variants) => {
+    const drawTable = (doc, x0, y0, sizes, colors, stockTotals) => {
       const rowH = 20;
       const colW = 34;
       const labelW = 60;
@@ -889,13 +942,8 @@ router.post('/generate-pdf', async (req, res) => {
         let cx = x0 + labelW;
 
         sizes.forEach(sz => {
-          const matchingVariants = variants.filter(v =>
-            (v.color?.trim() || '-') === clr &&
-            v.size?.trim().toUpperCase() === sz
-          );
-          const val = matchingVariants.length
-            ? matchingVariants.reduce((total, variant) => total + (Number(variant.cartons) || 0), 0)
-            : '-';
+          const colorTotals = stockTotals.get(clr);
+          const val = colorTotals?.has(sz) ? colorTotals.get(sz) : '-';
 
           doc
             .fillColor(val !== '-' ? '#263238' : '#999')
@@ -914,6 +962,8 @@ router.post('/generate-pdf', async (req, res) => {
 
       return y;
     };
+
+    const pdfImages = new Map();
 
     /* ---------------- LOOP ---------------- */
 
@@ -971,7 +1021,11 @@ router.post('/generate-pdf', async (req, res) => {
       const imageBuffer = g.image && imageBuffers.get(g.image);
       if (imageBuffer) {
         try {
-          const imgObj = doc.openImage(imageBuffer);
+          let imgObj = pdfImages.get(g.image);
+          if (!imgObj) {
+            imgObj = doc.openImage(imageBuffer);
+            pdfImages.set(g.image, imgObj);
+          }
           const iw = imgObj.width;
           const ih = imgObj.height;
 
@@ -989,7 +1043,7 @@ router.post('/generate-pdf', async (req, res) => {
           const dx = cx + (cw - sw) / 2;
           const dy = cy + (ch - sh) / 2;
 
-          doc.image(imageBuffer, dx, dy, {
+          doc.image(imgObj, dx, dy, {
             width: sw,
             height: sh
           });
@@ -999,10 +1053,9 @@ router.post('/generate-pdf', async (req, res) => {
       }
 
       /* TABLE AREA */
-      const vars = g.variants;
       const tableY = 150;
       const rightX = LEFT_W + 10;
-      drawTable(doc, rightX, tableY, sizes, colors, vars);
+      drawTable(doc, rightX, tableY, sizes, colors, g.stockTotals);
 
       /* FOOTER */
       doc
@@ -1019,7 +1072,11 @@ router.post('/generate-pdf', async (req, res) => {
     doc.end();
   } catch (e) {
     console.error(e);
-    res.status(500).send('PDF generation failed');
+    if (res.headersSent) {
+      res.destroy(e);
+    } else {
+      res.status(500).send('PDF generation failed');
+    }
   }
 });
 
