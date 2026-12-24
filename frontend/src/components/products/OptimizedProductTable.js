@@ -674,27 +674,45 @@ export default function OptimizedProductTable({ title = 'Stock Inventory' }) {
   const handleExportPDF = useCallback(async () => {
     try {
       setPdfLoading(true);
-      const allProducts = await fetchAllForExport();
-      if (!allProducts.length) { alert('No products to export.'); return; }
-      const idsToExport = allProducts.map(p => p._id);
+      const selectedIds = selected.length > 0 ? selected : [];
+      const exportFilters = selectedIds.length ? {} : {
+        ...filterQueryParams,
+        ...(debouncedSearch.trim() ? { search: debouncedSearch.trim() } : {}),
+      };
 
       const response = await api.post('/pdf/generate-pdf', {
-        productIds: idsToExport,
+        productIds: selectedIds,
+        filters: exportFilters,
         includeImages: pdfExportType === 'withImage',
-        showRate, showMRP,
-        filters: {}
-      }, { responseType: 'blob', timeout: 300000 });
+        showRate,
+        showMRP,
+      }, { responseType: 'blob', timeout: 600000 });
 
-      triggerDownload(new Blob([response.data], { type: 'application/pdf' }), 'catalogue.pdf');
+      const pdfBlob = new Blob([response.data], { type: 'application/pdf' });
+      const signature = new Uint8Array(await pdfBlob.slice(0, 5).arrayBuffer());
+      if (pdfBlob.size < 8 || String.fromCharCode(...signature) !== '%PDF-') {
+        const message = await pdfBlob.text().catch(() => '');
+        throw new Error(message.slice(0, 180) || 'Server did not return a valid PDF.');
+      }
+      triggerDownload(pdfBlob, 'catalogue.pdf');
     } catch(err) {
       console.error('PDF error:', err);
-      if (err.code === 'ECONNABORTED') alert('⏱️ PDF generation timed out. Try PDF (No Image) or export fewer products.');
-      else if (err.response?.status === 502) alert('❌ Some product images could not be loaded after retries. No PDF was created. Please retry, or choose PDF (No Image).');
-      else alert('❌ PDF download failed. Please try again.');
+      let message = err.message || 'PDF download failed. Please try again.';
+      if (err.response?.data instanceof Blob) {
+        const responseText = await err.response.data.text().catch(() => '');
+        try {
+          const responseJson = JSON.parse(responseText);
+          message = responseJson.error || responseText || message;
+        } catch {
+          message = responseText || message;
+        }
+      }
+      if (err.code === 'ECONNABORTED') message = 'PDF generation timed out. Try PDF (No Image), or export a smaller filtered catalogue.';
+      alert(message);
     } finally {
       setPdfLoading(false);
     }
-  }, [fetchAllForExport, pdfExportType, showRate, showMRP]);
+  }, [selected, filterQueryParams, debouncedSearch, pdfExportType, showRate, showMRP]);
 
   // ── render ────────────────────────────────────────────────────────────────
   return (

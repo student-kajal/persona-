@@ -696,6 +696,15 @@ const uniqueValues = (variants, field) =>
   [...new Set(variants.map(variant => variant[field]).filter(value => value !== null && value !== undefined && value !== ''))]
     .sort((a, b) => String(a).localeCompare(String(b), undefined, { numeric: true }));
 
+const wrapColorLabel = (value, maxChars = 16) => {
+  const text = String(value || '-');
+  const lines = [];
+  for (let offset = 0; offset < text.length; offset += maxChars) {
+    lines.push(text.slice(offset, offset + maxChars));
+  }
+  return lines.join('\n');
+};
+
 /* ---------------- ROUTE ---------------- */
 
 router.post('/generate-pdf', async (req, res) => {
@@ -707,20 +716,48 @@ router.post('/generate-pdf', async (req, res) => {
   let layoutMs = 0;
   let imageLoadMs = 0;
   try {
-    const { includeImages, filters = {}, showRate, showMRP, productIds = [] } =
-      req.body;
+    const {
+      includeImages,
+      filters = {},
+      showRate,
+      showMRP,
+      productIds = []
+    } = req.body;
 
     /* ---------------- QUERY ---------------- */
-    const q = productIds.length
-      ? { _id: { $in: productIds }, isDeleted: { $ne: true } }
-      : {
-          isDeleted: { $ne: true },
-          ...Object.fromEntries(
-            Object.entries(filters)
-              .filter(([_, v]) => v)
-              .map(([k, v]) => [k, new RegExp(v, 'i')])
-          )
-        };
+    const ids = Array.isArray(productIds) ? productIds.filter(Boolean) : [];
+    const queryParts = [{ isDeleted: { $ne: true } }];
+    if (ids.length) {
+      queryParts.push({ _id: { $in: ids } });
+    } else {
+      const filterFields = [
+        'article', 'stockType', 'gender', 'color', 'size', 'series',
+        'mrp', 'rate', 'pairPerCarton'
+      ];
+      filterFields.forEach(field => {
+        const raw = filters?.[field];
+        const values = (Array.isArray(raw) ? raw : String(raw || '').split(','))
+          .map(value => String(value).trim())
+          .filter(Boolean);
+        if (!values.length) return;
+        const normalized = ['stockType', 'gender'].includes(field)
+          ? values.map(value => value.toLowerCase())
+          : values;
+        const numeric = ['mrp', 'rate', 'pairPerCarton'].includes(field);
+        queryParts.push({ [field]: { $in: numeric ? normalized.map(Number).filter(Number.isFinite) : normalized } });
+      });
+
+      const search = String(filters?.search || '').trim();
+      if (search) {
+        const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const searchRegex = new RegExp(escapedSearch, 'i');
+        queryParts.push({ $or: [
+          { article: searchRegex }, { color: searchRegex }, { series: searchRegex },
+          { gender: searchRegex }, { stockType: searchRegex }
+        ] });
+      }
+    }
+    const q = queryParts.length === 1 ? queryParts[0] : { $and: queryParts };
 
     const prods = await Product.find(q)
       .select('_id article image stockType gender mrp rate series size color cartons pairPerCarton')
@@ -762,7 +799,6 @@ router.post('/generate-pdf', async (req, res) => {
     const PAGE_H = 842;
 
     const LEFT_W = 380; // wide image panel
-    const MAX_COLORS_PER_PAGE = 28;
     const SIZES_PER_TABLE = 4;
 
     /* ---------------- GROUP ---------------- */
@@ -820,8 +856,21 @@ router.post('/generate-pdf', async (req, res) => {
       if (!sizeChunks.length) sizeChunks.push([]);
 
       const colorChunks = [];
-      for (let i = 0; i < colors.length; i += MAX_COLORS_PER_PAGE) {
-        colorChunks.push(colors.slice(i, i + MAX_COLORS_PER_PAGE));
+      let colorChunk = [];
+      let colorChunkHeight = 20;
+      colors.forEach(color => {
+        const estimatedLines = Math.max(1, Math.ceil(String(color || '-').length / 16));
+        const estimatedRowHeight = Math.max(20, estimatedLines * 11 + 8);
+        if (colorChunk.length && colorChunkHeight + estimatedRowHeight > 620) {
+          colorChunks.push(colorChunk);
+          colorChunk = [];
+          colorChunkHeight = 20;
+        }
+        colorChunk.push(color);
+        colorChunkHeight += estimatedRowHeight;
+      });
+      if (colorChunk.length) {
+        colorChunks.push(colorChunk);
       }
       if (!colorChunks.length) colorChunks.push([]);
 
@@ -832,30 +881,28 @@ router.post('/generate-pdf', async (req, res) => {
     pageCount = pages.length;
     layoutMs = Date.now() - stockReadyAt;
 
+    if (!pages.length) {
+      return res.status(404).json({ error: 'No products with available stock were found for this catalogue.' });
+    }
+
     const imageBuffers = new Map();
     const imageFetchStartedAt = Date.now();
     if (includeImages) {
       const imageUrls = [...new Set(groups.map(([, group]) => group.image).filter(Boolean))];
       imageCount = imageUrls.length;
       let nextImage = 0;
-      let imageFailureFound = false;
       const imageErrors = [];
-      const activeImageRequests = new Set();
       const workers = Array.from(
         { length: Math.min(20, imageUrls.length) },
         async () => {
-          while (!imageFailureFound && nextImage < imageUrls.length) {
+          while (nextImage < imageUrls.length) {
             const imageUrl = imageUrls[nextImage++];
             let lastError;
             for (let attempt = 1; attempt <= 2; attempt++) {
-              if (imageFailureFound) break;
-              const controller = new AbortController();
-              activeImageRequests.add(controller);
               try {
                 const response = await axios.get(imageUrl, {
                   responseType: 'arraybuffer',
                   timeout: 12000,
-                  signal: controller.signal,
                   maxContentLength: 10 * 1024 * 1024
                 });
                 const imageBuffer = await sharp(Buffer.from(response.data))
@@ -868,31 +915,22 @@ router.post('/generate-pdf', async (req, res) => {
                 lastError = null;
                 break;
               } catch (error) {
-                if (imageFailureFound || controller.signal.aborted) break;
                 lastError = error;
                 console.error(`Image load attempt ${attempt}/2 failed:`, error.message);
                 if (attempt < 2) {
                   await new Promise(resolve => setTimeout(resolve, attempt * 1000));
                 }
-              } finally {
-                activeImageRequests.delete(controller);
               }
             }
             if (lastError) {
               imageErrors.push({ imageUrl, message: lastError.message });
-              imageFailureFound = true;
-              activeImageRequests.forEach(controller => controller.abort());
             }
           }
         }
       );
       await Promise.all(workers);
       if (imageErrors.length) {
-        console.error(`PDF export stopped: image loading failed after ${Math.round((Date.now() - stockReadyAt) / 1000)}s`);
-        return res.status(502).json({
-          error: 'A product image could not be loaded after 2 attempts. No PDF was created; please retry or use PDF (No Image).',
-          failedImages: imageErrors.length
-        });
+        console.warn(`PDF export continuing without ${imageErrors.length} unavailable image(s).`);
       }
     }
     imageLoadMs = Date.now() - imageFetchStartedAt;
@@ -917,18 +955,18 @@ router.post('/generate-pdf', async (req, res) => {
     /* ---------------- TABLE DRAWER ---------------- */
 
     const drawTable = (doc, x0, y0, sizes, colors, stockTotals) => {
-      const rowH = 20;
-      const colW = 34;
-      const labelW = 60;
+      const headerH = 20;
+      const colW = 28;
+      const labelW = 90;
       const totalW = labelW + sizes.length * colW;
 
       // HEADER
-      doc.rect(x0, y0, totalW, rowH).fillColor('#0B1F3B').fill();
+      doc.rect(x0, y0, totalW, headerH).fillColor('#0B1F3B').fill();
       doc
         .fillColor('white')
         .font('Helvetica-Bold')
         .fontSize(9)
-        .text('COLOR', x0 + 6, y0 + 6, { width: labelW - 10 });
+        .text('COLOR', x0 + 6, y0 + 6, { width: labelW - 12 });
 
       let hx = x0 + labelW;
       sizes.forEach(s => {
@@ -936,9 +974,16 @@ router.post('/generate-pdf', async (req, res) => {
         hx += colW;
       });
 
-      let y = y0 + rowH;
+      let y = y0 + headerH;
 
       colors.forEach((clr, i) => {
+        const colorText = wrapColorLabel(clr);
+        const colorTextHeight = doc.heightOfString(colorText, {
+          width: labelW - 12,
+          font: 'Helvetica-Bold',
+          fontSize: 9,
+        });
+        const rowH = Math.max(20, Math.ceil(colorTextHeight) + 8);
         doc
           .rect(x0, y, totalW, rowH)
           .fillColor(i % 2 ? ROW_DARK : ROW_LIGHT)
@@ -948,7 +993,10 @@ router.post('/generate-pdf', async (req, res) => {
           .fillColor('#3E3A20')
           .font('Helvetica-Bold')
           .fontSize(9)
-          .text(clr, x0 + 6, y + 6, { width: labelW - 10 });
+          .text(colorText, x0 + 6, y + 4, {
+            width: labelW - 12,
+            lineBreak: true,
+          });
 
         let cx = x0 + labelW;
 
@@ -960,7 +1008,7 @@ router.post('/generate-pdf', async (req, res) => {
             .fillColor(val !== '-' ? '#263238' : '#999')
             .font(val !== '-' ? 'Helvetica-Bold' : 'Helvetica')
             .fontSize(9)
-            .text(val.toString(), cx, y + 6, {
+            .text(val.toString(), cx, y + Math.max(4, (rowH - 10) / 2), {
               width: colW,
               align: 'center'
             });

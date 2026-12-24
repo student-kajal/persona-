@@ -40,6 +40,11 @@ export default function ChallanList() {
   const fetchPdfBlob = async (url) => {
     const res = await api.get(url, { responseType: 'blob', timeout: 40000 });
     if (!res.data || res.data.size === 0) throw new Error('Empty PDF received');
+    const signature = new Uint8Array(await res.data.slice(0, 5).arrayBuffer());
+    if (String.fromCharCode(...signature) !== '%PDF-') {
+      const message = await res.data.text().catch(() => '');
+      throw new Error(message.slice(0, 140) || 'Server did not return a valid PDF');
+    }
     return new Blob([res.data], { type: 'application/pdf' });
   };
 
@@ -49,7 +54,8 @@ export default function ChallanList() {
     a.href = url; a.download = filename;
     document.body.appendChild(a); a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    // Keep the object URL alive until the browser has started reading the file.
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handleDownload = async (challanId, invoiceNo, type) => {
@@ -109,7 +115,7 @@ export default function ChallanList() {
       <h4 style={{ marginBottom: 18, fontWeight: 700 }}>All Challans</h4>
 
       <div style={{ overflowX: 'auto' }}>
-        <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+        <table style={{ width: '100%', minWidth: 760, borderCollapse: 'collapse', fontSize: 13 }}>
           <thead>
             <tr style={{ background: '#1e293b', color: '#e2e8f0' }}>
               {['Invoice No', 'Party Name', 'Date', 'Station', 'Total Cartons', 'Challan PDF', 'Catalogue PDF'].map(h => (

@@ -1149,18 +1149,20 @@ const handleGeneratePDF = async () => {
       timeout: 300000 // allow slower devices/networks to finish image-heavy catalogues
     });
 
-    triggerDownload(
-      new Blob([response.data], { type: 'application/pdf' }),
-      'catalogue.pdf'
-    );
+    const pdfBlob = new Blob([response.data], { type: 'application/pdf' });
+    const signature = new Uint8Array(await pdfBlob.slice(0, 5).arrayBuffer());
+    if (pdfBlob.size < 8 || String.fromCharCode(...signature) !== '%PDF-') {
+      const message = await pdfBlob.text().catch(() => '');
+      throw new Error(message.slice(0, 140) || 'Server returned an invalid PDF');
+    }
+
+    triggerDownload(pdfBlob, 'catalogue.pdf');
   } catch (err) {
     console.error('PDF Error:', err);
     if (err.code === 'ECONNABORTED') {
       alert('⏱️ PDF generation timed out. Try PDF (No Image) or export fewer products.');
-    } else if (err.response?.status === 502) {
-      alert('❌ Some product images could not be loaded after retries. No PDF was created. Please retry, or choose PDF (No Image).');
     } else {
-      alert('❌ PDF download failed. Please try again.');
+      alert(`❌ ${err.message || 'PDF download failed. Please try again.'}`);
     }
   } finally {
     setPdfLoading(false); // ✅ Stop loading
@@ -1324,6 +1326,7 @@ const handleGeneratePDF = async () => {
     disabled={pdfLoading}
   >
     <option value="withImage">PDF (With Image)</option>
+    <option value="withoutImage">PDF (No Image)</option>
   </select>
   <button 
     className="btn btn-primary" 
@@ -1366,7 +1369,7 @@ const handleGeneratePDF = async () => {
                 <p>Try adjusting your search or filters</p>
               </div>
             ) : (
-              <table className="table table-bordered table-hover">
+              <table className="table table-bordered table-hover" style={{ minWidth: 1040, marginBottom: 0 }}>
                 <thead className="table-dark">
                   <tr>
                     <th><input type="checkbox" checked={selected.length > 0 && selected.length === filteredProducts.length} onChange={handleSelectAll} /></th>
